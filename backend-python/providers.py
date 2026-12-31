@@ -1,0 +1,123 @@
+from __future__ import annotations
+
+import os
+import logging
+from typing import Any
+
+import httpx
+
+logger = logging.getLogger("gigindia.providers")
+BREVO_ENDPOINT = "https://api.brevo.com/v3/smtp/email"
+
+
+def escape_html(value: Any = "") -> str:
+    text = str(value or "")
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;").replace("'", "&#39;")
+
+
+async def send_email(to: str, subject: str, html: str, reply_to: str | None = None, sender_name: str = "GIG INDIA") -> None:
+    api_key = os.getenv("BREVO_API_KEY", "").strip()
+    sender_email = os.getenv("EMAIL_USER", "").strip()
+    if not api_key or not sender_email:
+        raise RuntimeError("Email service is not configured. Set BREVO_API_KEY and a verified EMAIL_USER sender.")
+    payload: dict[str, Any] = {
+        "sender": {"name": sender_name, "email": sender_email},
+        "to": [{"email": to}],
+        "subject": subject,
+        "htmlContent": html,
+    }
+    if reply_to:
+        payload["replyTo"] = {"email": reply_to}
+    async with httpx.AsyncClient(timeout=10) as client:
+        result = await client.post(
+            BREVO_ENDPOINT,
+            json=payload,
+            headers={"accept": "application/json", "api-key": api_key},
+        )
+    if not result.is_success:
+        # Do not include provider bodies or credentials in logs/responses.
+        logger.error("Transactional email provider rejected the request (HTTP %s)", result.status_code)
+        raise RuntimeError(f"Email provider rejected the request (HTTP {result.status_code}).")
+    logger.info("Email accepted by the transactional email provider")
+
+
+def password_reset_template(reset_url: str) -> str:
+    safe_url = escape_html(reset_url)
+    return f"""
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+      <h2 style="color: #7954f4;">GIG INDIA Password Reset</h2>
+      <p>Tumne password reset request ki hai.</p>
+      <p>Neeche wale button pe click karo:</p>
+      <a href="{safe_url}" style="background:#7954f4;color:white;padding:12px 24px;text-decoration:none;border-radius:6px;display:inline-block;">Reset Password</a>
+      <p style="color:#666;margin-top:20px;">Yeh link 10 minutes mein expire ho jaayega.</p>
+      <p style="color:#666;">Agar tumne request nahi ki toh ignore karo.</p>
+    </div>
+    """
+
+
+def proposal_accepted_template(gig_title: str, chat_url: str) -> str:
+    return f"""
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #17131b;">
+      <h2>Good news from GIG INDIA</h2>
+      <p>Your proposal for <strong>{escape_html(gig_title)}</strong> was accepted.</p>
+      <p>Your private project chat is ready. Only you and the client assigned to this gig can access it.</p>
+      <p><a href="{escape_html(chat_url)}" style="display:inline-block;padding:12px 20px;border-radius:8px;background:#7954f4;color:#fff;text-decoration:none;font-weight:bold;">Open project chat</a></p>
+      <p>If you are not signed in, log in with your GIG INDIA account first, then open this link again.</p>
+    </div>
+    """
+
+
+async def send_support_email(data: dict[str, Any]) -> None:
+    recipient = os.getenv("SUPPORT_EMAIL", "").strip() or os.getenv("EMAIL_USER", "").strip()
+    if not recipient:
+        raise RuntimeError("Support email recipient is not configured")
+    safe_name = escape_html(data.get("name"))
+    safe_email = escape_html(data.get("email"))
+    safe_role = escape_html(data.get("role"))
+    safe_topic = escape_html(data.get("topic"))
+    safe_message = escape_html(data.get("message")).replace("\r\n", "\n").replace("\n", "<br>")
+    html = (
+        '<div style="font-family:Arial,sans-serif;max-width:640px;margin:auto;color:#17131b">'
+        "<h2>New support request</h2>"
+        f"<p><b>Name:</b> {safe_name}</p><p><b>Email:</b> {safe_email}</p>"
+        f"<p><b>Account type:</b> {safe_role}</p><p><b>Topic:</b> {safe_topic}</p>"
+        f"<p><b>Message:</b></p><p>{safe_message}</p></div>"
+    )
+    await send_email(recipient, f"[GIG INDIA support] {data.get('topic', '')}", html, reply_to=str(data.get("email", "")), sender_name="GIG INDIA Support")
+
+
+def whatsapp_text(kind: str, *values: Any) -> str:
+    if kind == "proposalReceived":
+        return f'🎉 GIG INDIA: New proposal received on your gig "{values[0]}". Log in to review it.'
+    if kind == "proposalAccepted":
+        return f'✅ GIG INDIA: Your proposal was accepted for "{values[0]}". Open GIG INDIA to start working.'
+    if kind == "paymentReceived":
+        return f"💰 GIG INDIA: ₹{values[0]} has been released to your account. Great work!"
+    if kind == "gigCompleted":
+        return f'🏆 GIG INDIA: Gig "{values[0]}" marked complete. Leave a review!'
+    if kind == "paymentEscrowed":
+        return f'💳 GIG INDIA: ₹{values[1]} for "{values[0]}" has been received. After the client closes the project, an admin reviews and approves the student payout.'
+    return ""
+
+
+async def send_whatsapp(to: str | None, message: str) -> None:
+    sid = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
+    token = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
+    sender = os.getenv("TWILIO_WHATSAPP_NUMBER", "").strip()
+    if not to or not sid or not token or not sender:
+        return
+    normalized = str(to).strip()
+    if normalized.startswith("whatsapp:"):
+        normalized = normalized.removeprefix("whatsapp:")
+    if normalized.startswith("+"):
+        destination = normalized
+    else:
+        destination = f"+91{normalized}"
+    url = f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json"
+    try:
+        async with httpx.AsyncClient(timeout=10, auth=(sid, token)) as client:
+            result = await client.post(url, data={"From": sender, "To": f"whatsapp:{destination}", "Body": message})
+        if not result.is_success:
+            logger.warning("WhatsApp provider rejected notification (HTTP %s)", result.status_code)
+    except httpx.HTTPError as exc:
+        logger.warning("WhatsApp notification failed: %s", exc.__class__.__name__)
