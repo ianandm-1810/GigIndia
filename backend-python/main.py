@@ -65,13 +65,28 @@ app.add_middleware(
 @app.middleware("http")
 async def api_rate_limit(request: Request, call_next):
     path = request.url.path
-    if path.startswith("/api"):
+    # CORS preflight requests do not perform an application action. Let the
+    # CORS middleware answer them without consuming API/auth rate-limit slots.
+    if path.startswith("/api") and request.method != "OPTIONS":
         forwarded = request.headers.get("x-forwarded-for", "").split(",", 1)[0].strip()
         identity = forwarded or (request.client.host if request.client else "unknown")
         if not limiter.allow("api", identity, 100, 900):
             return JSONResponse({"message": "Too many requests, please try again later"}, status_code=429)
-        if path.startswith("/api/auth") and not limiter.allow("auth", identity, 10, 900):
-            return JSONResponse({"message": "Too many login attempts, please try again later"}, status_code=429)
+        auth_limit = None
+        if request.method == "POST" and path == "/api/auth/login":
+            auth_limit = ("auth-login", 10, 900)
+        elif request.method == "POST" and path == "/api/auth/register":
+            auth_limit = ("auth-register", 10, 900)
+        elif request.method == "POST" and path == "/api/auth/forgot-password":
+            auth_limit = ("auth-forgot-password", 5, 900)
+        elif request.method == "PUT" and path.startswith("/api/auth/reset-password/"):
+            auth_limit = ("auth-reset-password", 10, 900)
+        elif request.method == "DELETE" and path == "/api/auth/delete-account":
+            auth_limit = ("auth-delete-account", 5, 900)
+        if auth_limit:
+            key, maximum, window_seconds = auth_limit
+            if not limiter.allow(key, identity, maximum, window_seconds):
+                return JSONResponse({"message": "Too many attempts, please try again later"}, status_code=429)
         if path == "/api/support" and not limiter.allow("support", identity, 5, 3600):
             return JSONResponse({"message": "Too many support requests. Please try again later."}, status_code=429)
     response = await call_next(request)
