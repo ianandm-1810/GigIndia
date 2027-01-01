@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+import smtplib
+import ssl
 import os
 import logging
+from email.message import EmailMessage
+from email.utils import formataddr
 from typing import Any
 
 import httpx
@@ -18,8 +23,53 @@ def escape_html(value: Any = "") -> str:
 async def send_email(to: str, subject: str, html: str, reply_to: str | None = None, sender_name: str = "GIG INDIA") -> None:
     api_key = os.getenv("BREVO_API_KEY", "").strip()
     sender_email = os.getenv("EMAIL_USER", "").strip()
+    provider = os.getenv("EMAIL_PROVIDER", "").strip().lower() or ("brevo" if api_key else "smtp")
+
+    if provider == "smtp":
+        email_password = os.getenv("EMAIL_PASS", "").replace(" ", "").strip()
+        if not sender_email or not email_password:
+            raise RuntimeError("SMTP email is not configured. Set EMAIL_USER and EMAIL_PASS to a Gmail address and App Password.")
+
+        message = EmailMessage()
+        message["From"] = formataddr((sender_name, sender_email))
+        message["To"] = to
+        message["Subject"] = subject
+        if reply_to:
+            message["Reply-To"] = reply_to
+        message.set_content("This email contains HTML content. Open it in an email app that supports HTML.")
+        message.add_alternative(html, subtype="html")
+        smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
+        try:
+            smtp_port = int(os.getenv("SMTP_PORT", "587"))
+        except ValueError:
+            raise RuntimeError("SMTP_PORT must be a valid port number.") from None
+
+        def deliver() -> None:
+            context = ssl.create_default_context()
+            if smtp_port == 465:
+                with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15, context=context) as client:
+                    client.login(sender_email, email_password)
+                    client.send_message(message)
+            else:
+                with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as client:
+                    client.ehlo()
+                    client.starttls(context=context)
+                    client.ehlo()
+                    client.login(sender_email, email_password)
+                    client.send_message(message)
+
+        try:
+            await asyncio.to_thread(deliver)
+        except Exception as exc:
+            logger.error("SMTP email delivery failed (%s)", exc.__class__.__name__)
+            raise RuntimeError("SMTP email delivery failed. Check EMAIL_USER, the Gmail App Password, and SMTP settings.") from None
+        logger.info("Email accepted by the SMTP provider")
+        return
+
+    if provider != "brevo":
+        raise RuntimeError("EMAIL_PROVIDER must be set to 'brevo' or 'smtp'.")
     if not api_key or not sender_email:
-        raise RuntimeError("Email service is not configured. Set BREVO_API_KEY and a verified EMAIL_USER sender.")
+        raise RuntimeError("Brevo email is not configured. Set BREVO_API_KEY and a verified EMAIL_USER sender.")
     payload: dict[str, Any] = {
         "sender": {"name": sender_name, "email": sender_email},
         "to": [{"email": to}],
